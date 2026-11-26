@@ -4,6 +4,24 @@ The service is explicitly single-instance. A re-entrant lock serializes all
 state transitions; because table switching is an atomic reference swap under
 that lock, an announcement is always judged by exactly one effective table,
 and the enable-time recheck sees a consistent route set.
+
+Health-probe design
+-------------------
+``/healthz`` must stay inside the Docker Compose probe budget even with many
+announced routes and while a candidate enable is running its whole-table
+recheck. To guarantee that:
+
+* Every *effective* state (active version/fingerprint/records, announced
+  count and the Invalid count under that table, candidate count) is captured
+  in an immutable :class:`ActiveSnapshot` and published by a single
+  reference assignment under the lock.
+* :meth:`Store.health` reads that one reference *without taking the lock* and
+  never re-evaluates routes, so it is O(1) and cannot wait for an in-flight
+  recheck: while the recheck holds the lock, probes simply return the last
+  published (old-table) snapshot.
+* The Invalid count is maintained incrementally on ingress (announce /
+  withdraw) and, on a successful cut-over, taken from the single enable-time
+  recheck pass and published atomically together with the new table.
 """
 
 from __future__ import annotations
@@ -20,8 +38,8 @@ from typing import Optional
 from .rpki import (
     RoaRecord,
     count_states,
-    diff_new_invalid,
     evaluate_route,
+    recheck_cutover,
     table_fingerprint,
 )
 
@@ -43,6 +61,35 @@ class StoreConflict(Exception):
         self.code = code
         self.message = message
         self.extra = extra or {}
+
+
+@dataclass(frozen=True)
+class ActiveSnapshot:
+    """Immutable view of one effective state, published atomically.
+
+    All fields describe the *same* effective table at the same point in time;
+    a probe reading the snapshot can never mix versions, fingerprints or
+    counts from different states.
+    """
+
+    version: str
+    description: Optional[str]
+    records: tuple[RoaRecord, ...]
+    fingerprint: str
+    activated_at: str
+    announced_routes: int
+    invalid_routes: int
+    candidates: int
+
+    def as_table_view(self) -> dict:
+        return {
+            "version": self.version,
+            "description": self.description,
+            "fingerprint": self.fingerprint,
+            "record_count": len(self.records),
+            "activated_at": self.activated_at,
+            "records": [r.as_dict() for r in self.records],
+        }
 
 
 @dataclass
@@ -101,9 +148,30 @@ class Candidate:
 class Store:
     def __init__(self, seed_table: dict) -> None:
         self.lock = threading.RLock()
-        self._load_seed_into_state(seed_table)
         self.routes: dict[tuple[str, int], RouteState] = {}
         self.candidates: dict[str, Candidate] = {}
+        self._load_seed_into_state(seed_table)
+
+    def _build_snapshot(
+        self,
+        *,
+        version: str,
+        description: Optional[str],
+        records: list[RoaRecord] | tuple[RoaRecord, ...],
+        fingerprint: str,
+        activated_at: str,
+        invalid_routes: int,
+    ) -> ActiveSnapshot:
+        return ActiveSnapshot(
+            version=version,
+            description=description,
+            records=tuple(records),
+            fingerprint=fingerprint,
+            activated_at=activated_at,
+            announced_routes=len(self.routes),
+            invalid_routes=invalid_routes,
+            candidates=len(self.candidates),
+        )
 
     def _load_seed_into_state(self, seed_table: dict) -> None:
         records = [
@@ -114,60 +182,56 @@ class Store:
             )
             for item in seed_table.get("records", [])
         ]
-        self.seed_version = seed_table.get("version", "seed-unknown")
-        self.seed_description = seed_table.get("description")
-        self.active_version: str = str(seed_table.get("version", "active-1"))
-        self.active_description: Optional[str] = seed_table.get("description")
-        self.active_records: list[RoaRecord] = records
-        self.active_fingerprint: str = table_fingerprint(records)
-        self.activated_at: str = utc_now_iso()
+        self.seed_fingerprint = table_fingerprint(records)
+        # Seed table with an empty route set: Invalid count starts at zero.
+        self.snapshot = self._build_snapshot(
+            version=str(seed_table.get("version", "active-1")),
+            description=seed_table.get("description"),
+            records=records,
+            fingerprint=self.seed_fingerprint,
+            activated_at=utc_now_iso(),
+            invalid_routes=0,
+        )
 
     def reset(self, seed_table: dict) -> None:
         """Restore the freshly seeded state (used by tests)."""
         with self.lock:
-            self._load_seed_into_state(seed_table)
             self.routes.clear()
             self.candidates.clear()
+            self._load_seed_into_state(seed_table)
 
     # ------------------------------------------------------------------ views
 
     def active_table_view(self) -> dict:
-        with self.lock:
-            return {
-                "version": self.active_version,
-                "description": self.active_description,
-                "fingerprint": self.active_fingerprint,
-                "record_count": len(self.active_records),
-                "activated_at": self.activated_at,
-                "records": [r.as_dict() for r in self.active_records],
-            }
+        # Lock-free read of the immutable published snapshot.
+        return self.snapshot.as_table_view()
 
     def health(self) -> dict:
-        with self.lock:
-            invalid = sum(
-                1
-                for route in self.routes.values()
-                if evaluate_route(route.prefix, route.origin_asn, self.active_records)[
-                    "state"
-                ]
-                == "invalid"
-            )
-            return {
-                "status": "ok",
-                "time": utc_now_iso(),
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
-                "announced_routes": len(self.routes),
-                "invalid_routes_under_active_table": invalid,
-                "candidates": len(self.candidates),
-            }
+        """Probe payload from the last published snapshot.
+
+        No lock, no per-route re-evaluation. While a candidate enable is
+        running its recheck, this keeps returning the previous (still
+        effective) table's statistics instead of waiting for the recheck.
+        Every counter in the response belongs to the same snapshot.
+        """
+        snap = self.snapshot
+        return {
+            "status": "ok",
+            "time": utc_now_iso(),
+            "active_version": snap.version,
+            "active_fingerprint": snap.fingerprint,
+            "announced_routes": snap.announced_routes,
+            "invalid_routes_under_active_table": snap.invalid_routes,
+            "candidates": snap.candidates,
+        }
 
     def list_routes(self, state_filter: Optional[str] = None) -> list[dict]:
         with self.lock:
+            snap = self.snapshot
             items = []
             for route in sorted(self.routes.values(), key=lambda r: r.key):
                 verdict = evaluate_route(
-                    route.prefix, route.origin_asn, self.active_records
+                    route.prefix, route.origin_asn, snap.records
                 )
                 if state_filter and verdict["state"] != state_filter:
                     continue
@@ -198,6 +262,8 @@ class Store:
                 )
                 self.routes[key] = route
             else:
+                # Duplicate announcement of an existing (prefix, ASN) route:
+                # it stays a single route and must not be counted twice.
                 route.last_seen_at = now
                 route.announcement_count += 1
                 if collector is not None:
@@ -206,12 +272,28 @@ class Store:
                     route.last_peer = peer
 
             # Judged by the table effective at receipt time, inside the lock.
-            verdict = evaluate_route(prefix, origin_asn, self.active_records)
+            snap = self.snapshot
+            verdict = evaluate_route(prefix, origin_asn, snap.records)
+            # Only a genuinely new route can change the counters; a duplicate
+            # announcement keeps announcement_count semantics but is not
+            # counted twice in announced/Invalid totals.
+            if route.announcement_count == 1:
+                invalid = snap.invalid_routes + (
+                    1 if verdict["state"] == "invalid" else 0
+                )
+                self.snapshot = self._build_snapshot(
+                    version=snap.version,
+                    description=snap.description,
+                    records=snap.records,
+                    fingerprint=snap.fingerprint,
+                    activated_at=snap.activated_at,
+                    invalid_routes=invalid,
+                )
             return {
                 "accepted": True,
                 "received_at": now,
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
+                "active_version": snap.version,
+                "active_fingerprint": snap.fingerprint,
                 "route": route.as_dict(),
                 "validation": verdict,
             }
@@ -223,24 +305,40 @@ class Store:
         collector: Optional[str] = None,
     ) -> dict:
         with self.lock:
+            snap = self.snapshot
             if origin_asn is not None:
                 keys = [(prefix, int(origin_asn))]
             else:
+                # Prefix-only withdrawal removes every announced origin under
+                # that prefix; each removed origin decrements the counts.
                 keys = [key for key in self.routes if key[0] == prefix]
 
             removed: list[dict] = []
+            invalid_removed = 0
             for key in keys:
                 route = self.routes.pop(key, None)
                 if route is None:
                     continue
                 last_verdict = evaluate_route(
-                    route.prefix, route.origin_asn, self.active_records
+                    route.prefix, route.origin_asn, snap.records
                 )
+                if last_verdict["state"] == "invalid":
+                    invalid_removed += 1
                 item = route.as_dict()
                 item["last_validation_under_active_table"] = last_verdict
                 if collector is not None:
                     item["withdrawn_by_collector"] = collector
                 removed.append(item)
+
+            if removed:
+                self.snapshot = self._build_snapshot(
+                    version=snap.version,
+                    description=snap.description,
+                    records=snap.records,
+                    fingerprint=snap.fingerprint,
+                    activated_at=snap.activated_at,
+                    invalid_routes=snap.invalid_routes - invalid_removed,
+                )
 
             removed.sort(key=lambda r: (r["prefix"], r["origin_asn"]))
             return {
@@ -248,7 +346,7 @@ class Store:
                 "origin_asn": origin_asn,
                 "removed_count": len(removed),
                 "removed": removed,
-                "active_version": self.active_version,
+                "active_version": snap.version,
                 "processed_at": utc_now_iso(),
             }
 
@@ -300,6 +398,17 @@ class Store:
             trial = self._build_trial(candidate)
             candidate.latest_trial_id = trial["trial_id"]
             candidate.trials[trial["trial_id"]] = trial
+            # Candidate set changed; republish with the same effective table
+            # and route counters so the probe's candidate count stays current.
+            snap = self.snapshot
+            self.snapshot = self._build_snapshot(
+                version=snap.version,
+                description=snap.description,
+                records=snap.records,
+                fingerprint=snap.fingerprint,
+                activated_at=snap.activated_at,
+                invalid_routes=snap.invalid_routes,
+            )
             return candidate, trial, True
 
     def replace_candidate(
@@ -338,6 +447,15 @@ class Store:
             trial = self._build_trial(candidate)
             candidate.latest_trial_id = trial["trial_id"]
             candidate.trials[trial["trial_id"]] = trial
+            snap = self.snapshot
+            self.snapshot = self._build_snapshot(
+                version=snap.version,
+                description=snap.description,
+                records=snap.records,
+                fingerprint=snap.fingerprint,
+                activated_at=snap.activated_at,
+                invalid_routes=snap.invalid_routes,
+            )
             return candidate, trial
 
     def list_candidates(self) -> list[dict]:
@@ -377,11 +495,12 @@ class Store:
 
     def _build_trial(self, candidate: Candidate) -> dict:
         """Compute the trial against the routes currently in the table."""
+        snap = self.snapshot
         routes = list(self.routes.values())
-        blockers = diff_new_invalid(
-            routes, self.active_records, candidate.records
+        blockers, candidate_invalid = recheck_cutover(
+            routes, snap.records, candidate.records
         )
-        active_counts = count_states(routes, self.active_records)
+        active_counts = count_states(routes, snap.records)
         candidate_counts = count_states(routes, candidate.records)
         return {
             "trial_id": f"trial-{uuid.uuid4().hex[:12]}",
@@ -389,8 +508,8 @@ class Store:
             "created_at": utc_now_iso(),
             "authorization_version": candidate.version,
             "authorization_fingerprint": candidate.fingerprint,
-            "active_version_at_trial": self.active_version,
-            "active_fingerprint_at_trial": self.active_fingerprint,
+            "active_version_at_trial": snap.version,
+            "active_fingerprint_at_trial": snap.fingerprint,
             "routes_evaluated": len(routes),
             "new_invalid_count": len(blockers),
             "new_invalid": blockers,
@@ -421,20 +540,22 @@ class Store:
             if candidate is None:
                 raise KeyError(candidate_id)
 
+            snap = self.snapshot
+
             # Idempotent no-op: this exact authorization version/content is
             # already the effective table. Same content under a new version
             # label still goes through the checks and re-labels the active table.
             if (
-                candidate.fingerprint == self.active_fingerprint
-                and candidate.version == self.active_version
+                candidate.fingerprint == snap.fingerprint
+                and candidate.version == snap.version
             ):
                 return {
                     "enabled": True,
                     "already_active": True,
                     "candidate_id": candidate.id,
-                    "active_version": self.active_version,
-                    "active_fingerprint": self.active_fingerprint,
-                    "activated_at": self.activated_at,
+                    "active_version": snap.version,
+                    "active_fingerprint": snap.fingerprint,
+                    "activated_at": snap.activated_at,
                 }
 
             if expected_version is not None and expected_version != candidate.version:
@@ -499,7 +620,7 @@ class Store:
                 )
 
             # ... or the effective table itself changed since the trial.
-            if trial["active_fingerprint_at_trial"] != self.active_fingerprint:
+            if trial["active_fingerprint_at_trial"] != snap.fingerprint:
                 raise StoreConflict(
                     "RETRIAL_REQUIRED",
                     "试算基准生效表已变更，请重新试算后再启用",
@@ -508,15 +629,18 @@ class Store:
                         "trial_id": trial["trial_id"],
                         "reason": "active_table_changed",
                         "trial_active_version": trial["active_version_at_trial"],
-                        "current_active_version": self.active_version,
+                        "current_active_version": snap.version,
                     },
                 )
 
             # "未变也要按启用时仍在播的路由重核": always recompute from the
             # live route set rather than trusting the submission-time result.
+            # The single pass yields both the blockers and the total Invalid
+            # count under the candidate table, so no extra statistics pass is
+            # needed after a successful swap.
             live_routes = list(self.routes.values())
-            blockers = diff_new_invalid(
-                live_routes, self.active_records, candidate.records
+            blockers, candidate_invalid_total = recheck_cutover(
+                live_routes, snap.records, candidate.records
             )
             recheck = {
                 "checked_at": utc_now_iso(),
@@ -524,6 +648,8 @@ class Store:
                 "new_invalid_count": len(blockers),
             }
             if blockers:
+                # Rejected enable: the published snapshot (and therefore every
+                # probe statistic) is left exactly as it was.
                 raise StoreConflict(
                     "ENABLE_BLOCKED",
                     f"启用重核发现 {len(blockers)} 条将新增为 Invalid 的在播路由，"
@@ -531,30 +657,37 @@ class Store:
                     {
                         "candidate_id": candidate.id,
                         "trial_id": trial["trial_id"],
-                        "active_version": self.active_version,
-                        "active_fingerprint": self.active_fingerprint,
+                        "active_version": snap.version,
+                        "active_fingerprint": snap.fingerprint,
                         "recheck": recheck,
                         "blockers": blockers,
                     },
                 )
 
-            # Atomic cut-over.
-            previous_version = self.active_version
-            self.active_records = candidate.records
-            self.active_fingerprint = candidate.fingerprint
-            self.active_version = candidate.version
-            self.active_description = candidate.description
-            self.activated_at = utc_now_iso()
-            candidate.enabled_at = self.activated_at
+            # Atomic cut-over: new version/fingerprint/records and the new
+            # Invalid total are published in one snapshot assignment, so a
+            # probe can never observe the new table with the old counts (or
+            # vice versa).
+            previous_version = snap.version
+            activated_at = utc_now_iso()
+            self.snapshot = self._build_snapshot(
+                version=candidate.version,
+                description=candidate.description,
+                records=candidate.records,
+                fingerprint=candidate.fingerprint,
+                activated_at=activated_at,
+                invalid_routes=candidate_invalid_total,
+            )
+            candidate.enabled_at = activated_at
             return {
                 "enabled": True,
                 "already_active": False,
                 "candidate_id": candidate.id,
                 "trial_id": trial["trial_id"],
                 "previous_active_version": previous_version,
-                "active_version": self.active_version,
-                "active_fingerprint": self.active_fingerprint,
-                "activated_at": self.activated_at,
+                "active_version": candidate.version,
+                "active_fingerprint": candidate.fingerprint,
+                "activated_at": activated_at,
                 "recheck": recheck,
             }
 

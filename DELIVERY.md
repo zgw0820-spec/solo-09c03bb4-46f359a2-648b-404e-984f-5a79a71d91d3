@@ -1,6 +1,37 @@
 # 交付说明：RPKI Cut-over Guard
 
-日期：2026-11-26　形态：FastAPI 单实例服务 + Docker Compose 交付
+日期：2026-11-26（初版）；同日修订：健康探针性能与换表统计一致性修复
+形态：FastAPI 单实例服务 + Docker Compose 交付
+
+---
+
+## 〇、本次修订（探针修复）改了什么
+
+### 问题
+
+1. `Store.health()` 原来拿着全局唯一 `RLock`，对**每条在播路由逐条
+   `evaluate_route` 重判**，复杂度 O(路由数 × ROA 数)。在播路由一多，
+   单次探针就可能赶不上 `docker-compose.yml` 的 3 秒探测时限。
+2. 启用候选表的全表重核持同一把锁；重核期间 `/healthz` 阻塞等锁，
+   等于被迫等重核结束，无法在重核未结束时返回旧表统计。
+3. 版号、指纹、计数在响应里分散读取，缺少“同一生效状态”的原子保证。
+
+### 修复（保留原响应字段与全部启用规则）
+
+- 新增不可变 `ActiveSnapshot`（`app/store.py`）：把版号、描述、授权记录、
+  指纹、`activated_at`、在播数、该表下 Invalid 数、候选数封进一个冻结
+  对象，任何状态变迁都在锁内**一次性整体发布**（单次引用赋值）。
+- `/healthz` 改为**无锁读快照**：不取状态锁、不逐条重判路由，O(1) 返回；
+  重核持锁期间探针照常返回**上一份（旧表）快照**，不等待重核。
+- Invalid 数改为**增量维护**：通告仅在路由为新建时按当表判定计入；
+  重复通告同一条 `(prefix, ASN)` 只算一条；按前缀撤回时扣掉该前缀下
+  所有被撤起源（含其中的 Invalid 路由）。
+- `app/rpki.py` 新增 `recheck_cutover`：启用重核**单趟扫描**同时得到
+  阻断项列表与候选表 Invalid 总数。启用成功时新版表与新 Invalid 总数
+  在同一个快照里一起生效，**不为统计再做一轮全表重判**；启用被拒
+  （`ENABLE_BLOCKED` 等）时不发布新快照，原统计原样保留。
+- 响应字段（7 个）、10 个 API 路径、试算/启用的全部既有规则与冲突码
+  均未改变；原有 18 个测试零修改全部通过，另新增 8 个针对性测试。
 
 ---
 
@@ -138,19 +169,62 @@ HTTP 状态统计：**20 个 200 + 2 个预期 409**，无 5xx；uvicorn 服务�
 
 # 起服务 + 完整剧本（全新实例）
 .venv/bin/uvicorn app.main:app --port 8000 &
-bash scripts/demo_requests.sh
+bash scripts/demo_requests.sh   # 业务剧本
+bash scripts/demo_probe.sh      # 探针时延与换表一致性
 # 或 docker compose up --build 后执行同一脚本
 ```
+
+### 5. 探针修复的实测（2026-11-26，本工作区真实执行）
+
+自动化：`.venv/bin/python -m pytest -v` → **26 passed**（原 18 个零修改
+全绿 + 新增 8 个）。新增测试覆盖：
+
+| 测试 | 验证点 |
+| --- | --- |
+| `test_health_counts_duplicate_announcement_once` | 同 `(前缀,ASN)` 重复通告 5 次只算一条；Invalid 增量正确 |
+| `test_prefix_withdrawal_removes_every_origin_and_updates_counts` | 按前缀撤回扣掉该前缀所有起源，在播数/Invalid 数同步下降 |
+| `test_health_fields_come_from_one_consistent_snapshot` | 探针版号/指纹与生效表视图一致（同一快照） |
+| `test_blocked_enable_leaves_published_statistics_untouched` | `ENABLE_BLOCKED` 前后探针 4 项统计完全不变 |
+| `test_successful_enable_publishes_new_table_and_invalid_total_together` | 启用成功后新版号/指纹/新表 Invalid 总数同时生效 |
+| `test_enable_uses_single_pass_without_extra_statistics_sweep` | 启用路径不调用 `count_states`，无第二轮全表统计 |
+| `test_health_never_re_evaluates_routes` | monkeypatch 令 `evaluate_route` 抛错，探针仍正常 → 不重判 |
+| `test_probe_returns_old_snapshot_while_enable_recheck_runs` | 用线程闸门把重核卡在持锁中途，探针 <1s 返回旧表统计；放行后切到新表 |
+
+探针时延基准（同机对比，真实测量）：
+
+| 在播路由数 | 旧实现（每次全量重判） | 新实现（快照读取，200 次均值） |
+| --- | --- | --- |
+| 100 | — | 0.0017 ms |
+| 1000 | — | 0.0023 ms |
+| 5000 | **86.24 ms/次** 且需与重核抢锁 | 0.0032 ms（约 2.7 万倍差距） |
+
+真实 HTTP 演示（`scripts/demo_probe.sh`，输出存 `demo/probe_demo.log`）：
+
+- 灌入 **512 条**在播路由后连续 5 次探针，`time_total` 均约 **1 ms**，
+  远低于 Compose 的 3 秒预算；512 条下 `announced_routes=512, invalid=0`。
+- 同一条路由重复通告 5 次 + 1 条越权路由：`announced_routes=514`、
+  `invalid=1`（重复只算一条）。
+- 按前缀撤回 `192.0.2.0/24`（两个起源）：回到 `announced_routes=512`、
+  `invalid=0`（扣掉所有被撤起源）。
+- 阻断式启用返回 `409 ENABLE_BLOCKED` 后，探针仍是 `active-1` 且统计不变。
+- 干净候选启用与探针并发：探针时延 1–8 ms 不被重核阻塞；切表后探针版号、
+  指纹与 `/api/active/authorizations` 完全一致；切表后新到一条越权路由，
+  下一次探针 `invalid=1`（新表增量立即生效）。
+- 原业务剧本 `scripts/demo_requests.sh` 复跑结果不变：**20×200 + 2×409**，
+  服务端日志无 error/traceback（输出存 `demo/demo_run.log`）。
 
 ---
 
 ## 三、未完成事项 / 已知限制
 
-1. **Docker Compose 未在本机构建实跑**：执行环境没有 docker daemon 且无 root，
-   无法验证 `docker compose up --build` 的镜像构建与健康检查；目前只做了
-   Compose YAML 解析校验，并用等价 Python 3.11 + 锁定版本依赖在 uvicorn 上
-   完整实测。Dockerfile 仅用标准 `python:3.11-slim` + `pip install -r
-   requirements.txt`，风险点主要是网络拉取基础镜像/PyPI。
+1. **Docker Compose 未在本机构建实跑**：本次修订环境同样没有 docker
+   daemon 且无 root，无法验证 `docker compose up --build` 的镜像构建与
+   容器内健康检查；已做 Compose YAML 解析校验，并用等价 Python 3.11 +
+   锁定版本依赖在 uvicorn 上完整实测（含探针剧本）。`docker-compose.yml`
+   的 healthcheck 定义（`urllib` 访问 `/healthz`、timeout=3s）未改动，
+   而探针已变为无锁 O(1) 快照读取、不依赖路由规模，3 秒预算留有充足余量。
+   Dockerfile 仅用标准 `python:3.11-slim` + `pip install -r
+   requirements.txt`，主要外部风险是基础镜像/PyPI 网络拉取。
 2. **内存单例、无持久化**：BGP 在播路由、候选与 trial 令牌在进程重启后丢失，
    授权表回到 `data/active_table.json`（或 `RPKI_SEED_PATH`）种子。
    采集器通常会重放/重连；如需跨重启保留候选，需要加 SQLite/卷快照（未做）。

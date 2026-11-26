@@ -156,26 +156,30 @@ def count_states(
     return counts
 
 
-def diff_new_invalid(
+def recheck_cutover(
     routes: Iterable["RouteLike"],  # noqa: F821
     active_records: Iterable[RoaRecord],
     candidate_records: Iterable[RoaRecord],
-) -> list[dict]:
-    """Routes allowed by the active table but INVALID under the candidate.
+) -> tuple[list[dict], int]:
+    """Single enable-time pass over the live routes.
 
-    "Allowed" means either Valid or NotFound under the active table; only
-    routes that become Invalid are blocking for a cut-over. Routes already
-    Invalid under the active table are not "new" and therefore not blockers.
-    Only currently present (still announced) routes are passed in, so this
-    same function serves both submission-time trial and enable-time recheck.
+    Returns ``(blockers, candidate_invalid_total)`` where ``blockers`` are the
+    newly-Invalid routes (allowed under the active table, Invalid under the
+    candidate) and ``candidate_invalid_total`` counts *every* live route that
+    is Invalid under the candidate table. Computing both in one pass means a
+    successful cut-over can publish the new table and its Invalid statistic
+    together without a second whole-table re-evaluation.
     """
     blockers: list[dict] = []
+    candidate_invalid_total = 0
     for route in routes:
         network = parse_ipv4_prefix(route.prefix)
         active_verdict = evaluate_network(network, route.origin_asn, active_records)
         candidate_verdict = evaluate_network(
             network, route.origin_asn, candidate_records
         )
+        if candidate_verdict["state"] == INVALID:
+            candidate_invalid_total += 1
         if candidate_verdict["state"] != INVALID:
             continue
         if active_verdict["state"] == INVALID:
@@ -194,4 +198,4 @@ def diff_new_invalid(
             }
         )
     blockers.sort(key=lambda item: (item["prefix"], item["origin_asn"]))
-    return blockers
+    return blockers, candidate_invalid_total

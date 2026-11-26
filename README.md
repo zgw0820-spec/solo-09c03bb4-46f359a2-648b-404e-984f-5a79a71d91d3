@@ -47,12 +47,13 @@ python3 -m venv .venv
 另开终端跑端到端 API 演示（建议对**全新启动**的实例运行）：
 
 ```bash
-bash scripts/demo_requests.sh
+bash scripts/demo_requests.sh   # 完整业务剧本：试算/阻断/撤回/切表
+bash scripts/demo_probe.sh      # 探针时延与换表一致性剧本（512 条在播路由）
 # 或指定地址：bash scripts/demo_requests.sh http://other-host:8000
 ```
 
-演示的完整真实输出已保存在 `demo/demo_run.log`；自动化测试日志在
-`demo/pytest_run.log`。
+演示的完整真实输出已保存在 `demo/demo_run.log`、`demo/probe_demo.log`；
+自动化测试日志在 `demo/pytest_run.log`。
 
 运行测试：
 
@@ -202,12 +203,32 @@ curl -sS -X POST $B/api/candidates/cutover/trial | jq -r '.trial_id'
 
 ## 6. 设计与并发
 
-- `app/rpki.py`：纯函数判定 + 指纹 + 新增 Invalid 差分，无框架依赖
+- `app/rpki.py`：纯函数判定 + 指纹 + 新增 Invalid 差分，无框架依赖；
+  `recheck_cutover` 在单趟扫描里同时给出阻断项与候选表 Invalid 总数
 - `app/store.py`：单例内存状态，`threading.RLock` 串行化所有状态变迁
 - `app/main.py`：薄 FastAPI 路由；同步路由在线程池中运行，锁保证一致性
 - 切表是锁内的引用替换：通告要么发生在切表前（进重核集合、按旧表判定），
   要么发生在切表后（按新表判定），不存在“判定表”和“生效表”错位的窗口
 - 因此部署必须保持 **单进程 / 单 worker**（Dockerfile 已固定 `--workers 1`）
+
+### 6.1 健康探针为什么不会超时
+
+Docker Compose 给 `/healthz` 的预算只有 3 秒，而在播路由可能成千上万。
+探针设计为**无锁 O(1) 快照读取**：
+
+- 每一个生效状态（版号、指纹、授权记录、在播数、该表下 Invalid 数、
+  候选数）封装在不可变的 `ActiveSnapshot` 中，状态变迁时在锁内**一次性
+  整体发布**（单次引用赋值）。因此同一次响应里的版号、指纹、在播数、
+  Invalid 数必然对应**同一生效状态**，不会出现新版号配旧计数的错位。
+- `/healthz` 只读这一个快照引用，**不获取状态锁、不逐条重判路由**，
+  时延与路由数无关（实测 512 条与 5000 条路由下均为微秒级）。
+- 启用候选表的全表重核持锁期间，探针无需等待：重核未结束就持续返回
+  **旧表快照**的统计，重核结束后才读到新快照。
+- Invalid 数在通告/撤回时**增量维护**：重复通告同一条 `(前缀, ASN)`
+  只算一条、不重复计数；按前缀撤回会扣掉该前缀下所有被撤起源。
+- 启用成功时，新版表与“新表下的 Invalid 总数”（取自同一次重核单趟
+  扫描）在同一个快照里一起生效，**不再为统计另跑一轮全表重判**；
+  启用被 `ENABLE_BLOCKED` 拒绝时不发布新快照，原统计保持不变。
 
 ## 7. 目录结构
 
@@ -215,12 +236,14 @@ curl -sS -X POST $B/api/candidates/cutover/trial | jq -r '.trial_id'
 app/
   main.py            # FastAPI 路由与错误处理
   models.py          # Pydantic 入参/校验（IPv4 前缀、ASN、maxLength）
-  rpki.py            # ROA 覆盖/Valid/Invalid/NotFound 与差分
-  store.py           # 线程安全单例：生效表、在播路由、候选、trial、启用
+  rpki.py            # ROA 覆盖/Valid/Invalid/NotFound 与单趟重核/差分
+  store.py           # 线程安全单例：生效快照、在播路由、候选、trial、启用
 data/active_table.json   # 预置生效表（可挂载替换）
-scripts/demo_requests.sh # 端到端 API 演示剧本
-tests/test_service.py    # 18 个 API/规则测试
-demo/demo_run.log        # 演示真实输出
+scripts/demo_requests.sh # 端到端业务 API 演示剧本
+scripts/demo_probe.sh    # 探针时延与换表一致性演示剧本
+tests/test_service.py    # 26 个 API/规则/探针测试
+demo/demo_run.log        # 业务演示真实输出
+demo/probe_demo.log      # 探针演示真实输出
 demo/pytest_run.log      # 测试真实输出
 Dockerfile
 docker-compose.yml

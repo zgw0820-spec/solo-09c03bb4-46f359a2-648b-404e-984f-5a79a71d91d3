@@ -360,3 +360,253 @@ def test_enable_without_trial_for_freshly_posted_candidate_uses_latest(client):
     r = enable(client, "auto")
     assert r.status_code == 200, r.text
     assert r.json()["active_version"] == "v9"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the health-probe fix (snapshot-based, lock-free probes)
+# ---------------------------------------------------------------------------
+
+
+def test_health_counts_duplicate_announcement_once(client):
+    # The same (prefix, ASN) announced several times is one live route.
+    for _ in range(5):
+        announce(client, "192.0.2.0/24", 65001)
+    # A second, distinct route that is Invalid under the seed table.
+    announce(client, "192.0.2.0/24", 65099)
+
+    health = client.get("/healthz").json()
+    assert health["announced_routes"] == 2
+    assert health["invalid_routes_under_active_table"] == 1
+
+
+def test_prefix_withdrawal_removes_every_origin_and_updates_counts(client):
+    announce(client, "192.0.2.0/24", 65001)  # valid
+    announce(client, "192.0.2.0/24", 65099)  # invalid (wrong origin)
+    announce(client, "192.0.2.128/25", 65098)  # invalid (wrong origin, /25)
+
+    health = client.get("/healthz").json()
+    assert health["announced_routes"] == 3
+    assert health["invalid_routes_under_active_table"] == 2
+
+    # Prefix-only withdrawal must deduct ALL withdrawn origins, including the
+    # valid one and both invalid ones.
+    r = client.post(
+        "/api/bgp/withdrawals", json={"prefix": "192.0.2.0/24"}
+    )
+    assert r.status_code == 200
+    assert r.json()["removed_count"] == 2  # exact-prefix matches only
+
+    health = client.get("/healthz").json()
+    assert health["announced_routes"] == 1
+    assert health["invalid_routes_under_active_table"] == 1
+
+    # Withdraw the remaining more-specific prefix by prefix as well.
+    r = client.post(
+        "/api/bgp/withdrawals", json={"prefix": "192.0.2.128/25"}
+    )
+    assert r.json()["removed_count"] == 1
+    health = client.get("/healthz").json()
+    assert health["announced_routes"] == 0
+    assert health["invalid_routes_under_active_table"] == 0
+
+
+def test_health_fields_come_from_one_consistent_snapshot(client):
+    announce(client, "192.0.2.0/24", 65001)
+    put_candidate(client, "c", SEED_RECORDS, version="v-snap")
+
+    health = client.get("/healthz").json()
+    table = client.get("/api/active/authorizations").json()
+
+    # Version and fingerprint in the probe must match the active table view,
+    # i.e. they describe the same effective state.
+    assert health["active_version"] == table["version"]
+    assert health["active_fingerprint"] == table["fingerprint"]
+    assert health["candidates"] == 1
+
+
+def test_blocked_enable_leaves_published_statistics_untouched(client):
+    announce(client, "198.18.0.0/16", 65010)
+    put_candidate(
+        client,
+        "cutover",
+        SEED_RECORDS
+        + [{"prefix": "198.18.0.0/16", "max_length": 24, "origin_asn": 65010}],
+        version="v2",
+    )
+    # New route after the trial: not_found under the active table (allowed),
+    # Invalid under the candidate -> enable must be blocked.
+    announce(client, "198.18.1.0/24", 65099)
+
+    before = client.get("/healthz").json()
+    r = enable(client, "cutover")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "ENABLE_BLOCKED"
+
+    after = client.get("/healthz").json()
+    # Rejected cut-over changes nothing: same version, fingerprint and counts.
+    assert after["active_version"] == before["active_version"]
+    assert after["active_fingerprint"] == before["active_fingerprint"]
+    assert after["announced_routes"] == before["announced_routes"]
+    assert (
+        after["invalid_routes_under_active_table"]
+        == before["invalid_routes_under_active_table"]
+    )
+    assert after["active_version"] == "2026-11-26-active-1"
+    assert after["invalid_routes_under_active_table"] == 0
+
+
+def test_successful_enable_publishes_new_table_and_invalid_total_together(client):
+    # One route valid, one not_found under the seed table.
+    announce(client, "192.0.2.0/24", 65001)
+    announce(client, "198.18.0.0/16", 65010)
+
+    # Candidate adds a covering ROA for 198.18/16 with a different origin, so
+    # 198.18/16 becomes Invalid under the new table; no *new* invalid blocker
+    # is needed here — instead build a clean candidate and create an invalid
+    # route that is already invalid under the active table too.
+    announce(client, "192.0.2.0/24", 65099)  # invalid already under active
+
+    put_candidate(
+        client,
+        "cutover",
+        SEED_RECORDS
+        + [{"prefix": "198.18.0.0/16", "max_length": 16, "origin_asn": 65010}],
+        version="v2",
+    )
+    r = enable(client, "cutover")
+    assert r.status_code == 200, r.text
+
+    health = client.get("/healthz").json()
+    table = client.get("/api/active/authorizations").json()
+    # New version and fingerprint are live...
+    assert health["active_version"] == "v2"
+    assert health["active_fingerprint"] == table["fingerprint"]
+    # ...and the Invalid total corresponds to the NEW table: 192.0.2/24 from
+    # AS65099 stays invalid; 198.18/16 from AS65010 is now valid.
+    assert health["announced_routes"] == 3
+    assert health["invalid_routes_under_active_table"] == 1
+
+    # A probe right after cut-over never carries stale old-table counts:
+    # cross-check against an explicit per-route evaluation via /api/routes.
+    invalid_routes = client.get("/api/routes?state=invalid").json()
+    assert invalid_routes["count"] == 1
+    assert invalid_routes["routes"][0]["origin_asn"] == 65099
+
+
+def test_enable_uses_single_pass_without_extra_statistics_sweep(
+    client, monkeypatch
+):
+    """A successful enable must not run a second whole-table sweep for stats."""
+    announce(client, "198.18.0.0/16", 65010)
+    put_candidate(
+        client,
+        "cutover",
+        SEED_RECORDS
+        + [{"prefix": "198.18.0.0/16", "max_length": 16, "origin_asn": 65010}],
+        version="v2",
+    )
+
+    import app.store as store_module
+
+    # count_states is the per-route statistics sweep; the enable path must not
+    # call it (only trial summaries do, and none runs inside enable).
+    calls = {"count": 0}
+    original = store_module.count_states
+
+    def tracked(*args, **kwargs):
+        calls["count"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, "count_states", tracked)
+    r = enable(client, "cutover")
+    assert r.status_code == 200, r.text
+    assert calls["count"] == 0
+
+
+def test_health_never_re_evaluates_routes(client, monkeypatch):
+    """The probe reads the snapshot and must not touch route evaluation."""
+    announce(client, "192.0.2.0/24", 65001)
+    announce(client, "192.0.2.0/24", 65099)
+
+    import app.store as store_module
+
+    def boom(*args, **kwargs):
+        raise AssertionError("healthz must not re-evaluate routes")
+
+    monkeypatch.setattr(store_module, "evaluate_route", boom)
+    # Even with many probes, no per-route evaluation may happen.
+    for _ in range(10):
+        health = client.get("/healthz").json()
+        assert health["announced_routes"] == 2
+        assert health["invalid_routes_under_active_table"] == 1
+
+
+def test_probe_returns_old_snapshot_while_enable_recheck_runs(client, monkeypatch):
+    """During a (slow) enable recheck the probe keeps serving the old table."""
+    # Enough routes to make the recheck observably slow when deliberately
+    # slowed down; none of them is a blocker so the enable ultimately succeeds.
+    for i in range(40):
+        announce(client, f"198.18.{i}.0/24", 65010)  # not_found under seed
+
+    put_candidate(
+        client,
+        "cutover",
+        SEED_RECORDS
+        + [{"prefix": "198.18.0.0/16", "max_length": 24, "origin_asn": 65010}],
+        version="v2",
+    )
+
+    import threading
+    import time
+
+    import app.rpki as rpki_module
+
+    original_evaluate = rpki_module.evaluate_network
+    gate_entered = threading.Event()
+    release_gate = threading.Event()
+
+    def slow_evaluate(network, origin_asn, records):
+        # Slow down only candidate-table evaluations performed by the recheck.
+        result = original_evaluate(network, origin_asn, records)
+        gate_entered.set()
+        release_gate.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(rpki_module, "evaluate_network", slow_evaluate)
+
+    enable_result = {}
+
+    def worker():
+        enable_result["response"] = enable(client, "cutover")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+
+    # Block until the enable recheck is genuinely holding the lock inside an
+    # evaluation; the gate then keeps it there until we release it.
+    assert gate_entered.wait(timeout=5)
+    assert thread.is_alive()
+
+    # While the recheck is blocking writers, probes must stay fast and keep
+    # returning the previous effective table's statistics.
+    started = time.perf_counter()
+    health = client.get("/healthz").json()
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert elapsed_ms < 1000, f"probe blocked for {elapsed_ms:.1f} ms"
+    assert health["active_version"] == "2026-11-26-active-1"
+    assert health["announced_routes"] == 40
+    assert health["invalid_routes_under_active_table"] == 0
+
+    # Let the recheck finish; the cut-over then publishes the new snapshot.
+    release_gate.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert enable_result["response"].status_code == 200
+
+    health = client.get("/healthz").json()
+    assert health["active_version"] == "v2"
+    # Under the candidate table every 198.18.X.0/24 from AS65010 is valid
+    # (covering /16, maxLength 24), so Invalid remains zero.
+    assert health["announced_routes"] == 40
+    assert health["invalid_routes_under_active_table"] == 0
+
